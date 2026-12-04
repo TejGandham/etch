@@ -12,10 +12,15 @@ from google import genai
 from google.genai import types
 from mcp.server.mcpserver import MCPServer
 
-DEFAULT_MODEL = "gemini-3-pro-image-preview"
-NB2_MODEL = "gemini-3.1-flash-image"  # Nano Banana 2, the fast Flash model
-ALLOWED_ASPECT_RATIOS = {"1:1", "16:9", "9:16", "4:3", "3:4", "21:9"}
-ALLOWED_RESOLUTIONS = {"1K", "2K"}  # Pro's tiers; NB2 additionally accepts "512px"
+DEFAULT_MODEL = "gemini-nano-banana-2.1"  # Nano Banana 2.1, default for final renders
+FAST_MODEL = "gemini-3.1-flash-lite-image"  # Nano Banana 2 Lite, fast 1K option drafts
+PRO_MODEL = "gemini-3-pro-image"  # Nano Banana Pro GA
+ALLOWED_ASPECT_RATIOS = {"1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"}
+EXTREME_ASPECT_RATIOS = {"4:1", "1:4", "8:1", "1:8"}  # Nano Banana 2.1 / Flash-Lite ratios
+ALLOWED_RESOLUTIONS = {"1K", "2K", "4K"}  # Pro's tiers
+NB2_1_RESOLUTIONS = ALLOWED_RESOLUTIONS | {"512px"}
+FAST_RESOLUTIONS = {"1K"}  # Flash-Lite supports 1K only
+THINKING_LEVELS = frozenset({"minimal", "medium", "high"})
 MAX_JOBS = 10
 MAX_VARIANTS = 5  # max agent-authored compositions per start_variant_job call
 JOB_TTL = timedelta(minutes=10)
@@ -53,6 +58,7 @@ class ImageProvider(Protocol):
     model_id: str
     key_env_var: str
     max_reference_images: int
+    supported_thinking_levels: frozenset[str]
 
     def supports(self, aspect_ratio: str, resolution: str) -> bool: ...
     def describe_support(self) -> str: ...
@@ -63,14 +69,15 @@ class ImageProvider(Protocol):
         resolution: str,
         api_key: str,
         reference_images: Sequence[ReferenceImage] = (),
+        thinking_level: Optional[str] = None,
     ) -> bytes: ...
 
 
 class GeminiProvider:
     """Google Gemini image models. Takes aspect_ratio and resolution natively.
 
-    Parameterized by ``model_id`` and the set of resolution tokens that model
-    accepts, so Pro (the default) and Nano Banana 2 (``NB2_MODEL``) share the
+    Parameterized by ``model_id``, supported resolutions/aspect ratios, and
+    supported thinking levels so Pro and Nano Banana 2 / 2.1 / Lite share the
     same ``generate()`` SDK path and differ only in registration.
     """
 
@@ -78,29 +85,34 @@ class GeminiProvider:
     max_reference_images = 14
 
     # etch resolution token -> the image_size string the google-genai SDK
-    # expects. Confirmed against the installed SDK (google-genai 2.10.0):
-    # its enumerated image sizes are "1K" | "2K" | "4K" | "512"
-    # (ImageConfigImageSize in google/genai/_gaos/types/interactions/
-    # imageconfig.py), so etch's "512px" token maps to the SDK literal
-    # "512"; "1K" and "2K" pass through unchanged.
-    _IMAGE_SIZE_MAP: dict[str, str] = {"512px": "512", "1K": "1K", "2K": "2K"}
+    # expects. SDK literal "512" corresponds to etch's "512px"; "1K", "2K", and
+    # "4K" pass through unchanged.
+    _IMAGE_SIZE_MAP: dict[str, str] = {"512px": "512", "1K": "1K", "2K": "2K", "4K": "4K"}
 
     def __init__(
         self,
         model_id: str = DEFAULT_MODEL,
         supported_resolutions: frozenset[str] = frozenset(ALLOWED_RESOLUTIONS),
+        supported_aspect_ratios: frozenset[str] = frozenset(ALLOWED_ASPECT_RATIOS),
+        supported_thinking_levels: frozenset[str] = frozenset({"high"}),
     ) -> None:
         self.model_id = model_id
         self._supported_resolutions = frozenset(supported_resolutions)
+        self._supported_aspect_ratios = frozenset(supported_aspect_ratios)
+        self.supported_thinking_levels = frozenset(supported_thinking_levels)
 
     def supports(self, aspect_ratio: str, resolution: str) -> bool:
-        return aspect_ratio in ALLOWED_ASPECT_RATIOS and resolution in self._supported_resolutions
+        return (
+            aspect_ratio in self._supported_aspect_ratios
+            and resolution in self._supported_resolutions
+        )
 
     def describe_support(self) -> str:
         return (
-            f"aspect_ratio ∈ {sorted(ALLOWED_ASPECT_RATIOS)}, "
+            f"aspect_ratio ∈ {sorted(self._supported_aspect_ratios)}, "
             f"resolution ∈ {sorted(self._supported_resolutions)}, "
-            f"reference_images <= {self.max_reference_images}"
+            f"reference_images <= {self.max_reference_images}, "
+            f"thinking_level ∈ {sorted(self.supported_thinking_levels)}"
         )
 
     def generate(
@@ -110,25 +122,31 @@ class GeminiProvider:
         resolution: str,
         api_key: str,
         reference_images: Sequence[ReferenceImage] = (),
+        thinking_level: Optional[str] = None,
     ) -> bytes:
         parts = [
             types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
             for image_bytes, mime_type in reference_images
         ]
         parts.append(types.Part(text=prompt))
+        config_kwargs: dict = {
+            "max_output_tokens": 32768,
+            "response_modalities": ["IMAGE"],
+            "image_config": types.ImageConfig(
+                aspect_ratio=aspect_ratio,
+                image_size=self._IMAGE_SIZE_MAP.get(resolution, resolution),
+            ),
+        }
+        if thinking_level is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=thinking_level.upper()
+            )
         try:
             client = genai.Client(api_key=api_key)
             response = client.models.generate_content(
                 model=self.model_id,
                 contents=[types.Content(role="user", parts=parts)],
-                config=types.GenerateContentConfig(
-                    max_output_tokens=32768,
-                    response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(
-                        aspect_ratio=aspect_ratio,
-                        image_size=self._IMAGE_SIZE_MAP.get(resolution, resolution),
-                    ),
-                ),
+                config=types.GenerateContentConfig(**config_kwargs),
             )
         except Exception as e:
             raise GenerationError(f"Gemini request failed: {type(e).__name__}") from e
@@ -151,44 +169,59 @@ class GeminiProvider:
 
 
 class MAIProvider:
-    """Microsoft MAI-Image-2.5, reachable via two transports.
+    """Microsoft MAI-Image-2.7, reachable via two transports.
 
     Selected by the ``MAI_TRANSPORT`` env var (default ``"foundry"``):
 
-    - ``foundry`` — Azure AI Foundry REST. POSTs ``{model, prompt, width, height}``
-      to ``{MAI_ENDPOINT}/mai/v1/images/generations`` with an ``api-key`` header;
-      reads ``data[0].b64_json``. Requires ``MAI_ENDPOINT`` and ``MAI_API_KEY``.
-    - ``openrouter`` — OpenRouter's OpenAI-style chat endpoint (no Azure
-      provisioning). POSTs a chat-completions request with
-      ``modalities: ["image"]`` and ``image_config`` to
-      ``/api/v1/chat/completions`` with a ``Bearer`` token; reads the image back
-      from ``choices[0].message.images[0].image_url.url`` (a base64 data URL).
+    - ``foundry`` — Azure AI Foundry REST.
+      - Text-to-image: POSTs JSON ``{model, prompt, width, height, output_format}``
+        to ``{MAI_ENDPOINT}/mai/v1/images/generations`` with an ``api-key`` header.
+      - With ``reference_images`` (1..5): POSTs multipart form-data to
+        ``{MAI_ENDPOINT}/mai/v1/images/edits`` with ``image`` file parts.
+      Reads ``data[0].b64_json``. Requires ``MAI_ENDPOINT`` and ``MAI_API_KEY``.
+    - ``openrouter`` — OpenRouter's dedicated Image API (no Azure provisioning).
+      POSTs ``{model, prompt, aspect_ratio, resolution, response_format, ...}``
+      (with ``input_references`` data URLs when conditioned) to
+      ``/api/v1/images`` with a ``Bearer`` token; reads ``data[0].b64_json``.
       Requires ``OPENROUTER_API_KEY``.
 
-    Both transports share the same capability surface. MAI is ~1 MP: it cannot do
-    "2K" (~4x over the pixel cap) or 21:9 (min-768 on both edges forces > 1.37 MP).
-    ``_SIZE_MAP`` is the single source of truth for the supported
-    (aspect_ratio, resolution) set; ``supports`` is membership in it. The Foundry
-    transport reads the mapped (width, height); OpenRouter passes the aspect_ratio
-    string straight to ``image_config`` (it derives the pixel dims itself).
+    Both transports share the same capability surface: 7 aspect ratios across
+    ``1K`` and ``2K`` (up to ~4.19 MP; no ``21:9``, ``4K``, or ``thinking_level``)
+    and up to 5 reference images.
     """
 
-    model_id = "mai-image-2.5"
-    max_reference_images = 0  # text-to-image only in V1; no reference conditioning
+    model_id = "mai-image-2.7"
+    max_reference_images = 5
+    supported_thinking_levels: frozenset[str] = frozenset()
 
     # Supported (aspect_ratio, resolution) -> Foundry (width, height); dims are
-    # multiples of 8 and each satisfies width,height >= 768 and w*h <= 1,048,576.
-    # OpenRouter accepts the same ratios (no 21:9) and derives its own dims.
+    # multiples of 16, each >= 768, 1K w*h <= 1,048,576, 2K w*h <= 4,194,304.
     _SIZE_MAP: dict[tuple[str, str], tuple[int, int]] = {
         ("1:1", "1K"): (1024, 1024),
         ("16:9", "1K"): (1360, 768),
         ("9:16", "1K"): (768, 1360),
         ("4:3", "1K"): (1024, 768),
         ("3:4", "1K"): (768, 1024),
+        ("3:2", "1K"): (1248, 832),
+        ("2:3", "1K"): (832, 1248),
+        ("1:1", "2K"): (2048, 2048),
+        ("16:9", "2K"): (2720, 1536),
+        ("9:16", "2K"): (1536, 2720),
+        ("4:3", "2K"): (2304, 1728),
+        ("3:4", "2K"): (1728, 2304),
+        ("3:2", "2K"): (2496, 1664),
+        ("2:3", "2K"): (1664, 2496),
     }
 
-    _OPENROUTER_DEFAULT_URL = "https://openrouter.ai/api/v1/chat/completions"
-    _OPENROUTER_DEFAULT_MODEL = "microsoft/mai-image-2.5"
+    _MIME_EXT_MAP: dict[str, str] = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/webp": "webp",
+        "image/heic": "heic",
+    }
+
+    _OPENROUTER_DEFAULT_URL = "https://openrouter.ai/api/v1/images"
+    _OPENROUTER_DEFAULT_MODEL = "microsoft/mai-image-2.7"
 
     def __init__(
         self,
@@ -206,13 +239,17 @@ class MAIProvider:
         else:
             self.key_env_var = key_env_var or "MAI_API_KEY"
             self._endpoint = endpoint if endpoint is not None else os.environ.get("MAI_ENDPOINT")
-            self._deployment = deployment or os.environ.get("MAI_DEPLOYMENT", "MAI-Image-2.5")
+            self._deployment = deployment or os.environ.get("MAI_DEPLOYMENT", "MAI-Image-2.7")
 
     def supports(self, aspect_ratio: str, resolution: str) -> bool:
         return (aspect_ratio, resolution) in self._SIZE_MAP
 
     def describe_support(self) -> str:
-        return f"{sorted(self._SIZE_MAP)} (1K only — no 21:9, no 2K, no reference images)"
+        return (
+            f"{sorted(self._SIZE_MAP)} "
+            f"(1K/2K across 7 ratios, up to {self.max_reference_images} reference images; "
+            "no 21:9, 4K, or thinking_level)"
+        )
 
     def generate(
         self,
@@ -221,64 +258,124 @@ class MAIProvider:
         resolution: str,
         api_key: str,
         reference_images: Sequence[ReferenceImage] = (),
+        thinking_level: Optional[str] = None,
     ) -> bytes:
-        if reference_images:
+        if len(reference_images) > self.max_reference_images:
             raise GenerationError(
-                "mai-image-2.5 does not support reference-image conditioning (text-to-image only)"
+                f"mai-image-2.7 supports at most {self.max_reference_images} reference images"
             )
+        if thinking_level is not None:
+            raise GenerationError("mai-image-2.7 does not support thinking_level")
         if self._transport == "openrouter":
-            return self._generate_openrouter(prompt, aspect_ratio, resolution, api_key)
-        return self._generate_foundry(prompt, aspect_ratio, resolution, api_key)
-
-    def _generate_foundry(self, prompt: str, aspect_ratio: str, resolution: str, api_key: str) -> bytes:
-        try:
-            width, height = self._SIZE_MAP[(aspect_ratio, resolution)]
-        except KeyError:
-            raise GenerationError(
-                f"mai-image-2.5 does not support aspect_ratio={aspect_ratio!r}, "
-                f"resolution={resolution!r}"
+            return self._generate_openrouter(
+                prompt, aspect_ratio, resolution, api_key, reference_images
             )
+        return self._generate_foundry(
+            prompt, aspect_ratio, resolution, api_key, reference_images
+        )
+
+    def _lookup_size(self, aspect_ratio: str, resolution: str) -> tuple[int, int]:
+        try:
+            return self._SIZE_MAP[(aspect_ratio, resolution)]
+        except KeyError as e:
+            raise GenerationError(
+                f"mai-image-2.7 does not support aspect_ratio={aspect_ratio!r}, "
+                f"resolution={resolution!r}"
+            ) from e
+
+    @staticmethod
+    def _decode_b64_data(body: dict, label: str) -> bytes:
+        items = body.get("data") or []
+        if not items or not items[0].get("b64_json"):
+            raise GenerationError(f"NO_IMAGE: {label} response had no image data")
+        return base64.b64decode(items[0]["b64_json"])
+
+    def _generate_foundry(
+        self,
+        prompt: str,
+        aspect_ratio: str,
+        resolution: str,
+        api_key: str,
+        reference_images: Sequence[ReferenceImage] = (),
+    ) -> bytes:
+        width, height = self._lookup_size(aspect_ratio, resolution)
         if not self._endpoint:
             raise GenerationError("MAI_ENDPOINT is not configured")
 
-        url = f"{self._endpoint.rstrip('/')}/mai/v1/images/generations"
-        payload = {"model": self._deployment, "prompt": prompt, "width": width, "height": height}
-        body = self._post(url, {"api-key": api_key}, payload, "MAI")
+        base = self._endpoint.rstrip("/")
+        if reference_images:
+            url = f"{base}/mai/v1/images/edits"
+            data = {
+                "model": self._deployment,
+                "prompt": prompt,
+                "width": str(width),
+                "height": str(height),
+            }
+            files = [
+                (
+                    "image",
+                    (
+                        f"ref_{i}.{self._MIME_EXT_MAP.get(img.mime_type, 'png')}",
+                        img.image_bytes,
+                        img.mime_type,
+                    ),
+                )
+                for i, img in enumerate(reference_images)
+            ]
+            body = self._request(url, {"api-key": api_key}, "MAI", data=data, files=files)
+        else:
+            url = f"{base}/mai/v1/images/generations"
+            payload = {
+                "model": self._deployment,
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "output_format": "png",
+            }
+            body = self._post(url, {"api-key": api_key}, payload, "MAI")
+        return self._decode_b64_data(body, "MAI")
 
-        items = body.get("data") or []
-        if not items or not items[0].get("b64_json"):
-            raise GenerationError("NO_IMAGE: MAI response had no image data")
-        return base64.b64decode(items[0]["b64_json"])
-
-    def _generate_openrouter(self, prompt: str, aspect_ratio: str, resolution: str, api_key: str) -> bytes:
-        payload = {
+    def _generate_openrouter(
+        self,
+        prompt: str,
+        aspect_ratio: str,
+        resolution: str,
+        api_key: str,
+        reference_images: Sequence[ReferenceImage] = (),
+    ) -> bytes:
+        self._lookup_size(aspect_ratio, resolution)
+        payload: dict = {
             "model": self._or_model,
-            "messages": [{"role": "user", "content": prompt}],
-            "modalities": ["image"],  # MAI-Image-2.5 is image-output-only (not image+text)
-            "image_config": {"aspect_ratio": aspect_ratio, "image_size": resolution},
+            "prompt": prompt,
+            "aspect_ratio": aspect_ratio,
+            "resolution": resolution,
+            "response_format": "b64_json",
         }
-        body = self._post(self._or_url, {"Authorization": f"Bearer {api_key}"}, payload, "OpenRouter")
+        if reference_images:
+            payload["input_references"] = [
+                f"data:{img.mime_type};base64,{base64.b64encode(img.image_bytes).decode('ascii')}"
+                for img in reference_images
+            ]
+        body = self._post(
+            self._or_url, {"Authorization": f"Bearer {api_key}"}, payload, "OpenRouter"
+        )
+        return self._decode_b64_data(body, "OpenRouter")
 
-        choices = body.get("choices") or []
-        images = (choices[0].get("message", {}).get("images") if choices else None) or []
-        url = images[0].get("image_url", {}).get("url", "") if images else ""
-        if not url:
-            raise GenerationError("NO_IMAGE: OpenRouter response had no image data")
-        b64 = url.split(",", 1)[1] if "," in url else url  # strip "data:image/png;base64," prefix
-        if not b64:
-            raise GenerationError("NO_IMAGE: OpenRouter image had no data")
-        return base64.b64decode(b64)
+    @classmethod
+    def _post(cls, url: str, auth_headers: dict, payload: dict, label: str) -> dict:
+        """POST JSON and return the parsed body, wrapping transport errors sanitized."""
+        return cls._request(
+            url,
+            {**auth_headers, "Content-Type": "application/json"},
+            label,
+            json=payload,
+        )
 
     @staticmethod
-    def _post(url: str, auth_headers: dict, payload: dict, label: str) -> dict:
-        """POST JSON and return the parsed body, wrapping transport errors sanitized."""
+    def _request(url: str, headers: dict, label: str, **httpx_kwargs) -> dict:
+        """POST to ``url`` and return the parsed JSON body with sanitized errors."""
         try:
-            resp = httpx.post(
-                url,
-                headers={**auth_headers, "Content-Type": "application/json"},
-                json=payload,
-                timeout=120.0,
-            )
+            resp = httpx.post(url, headers=headers, timeout=120.0, **httpx_kwargs)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as e:
@@ -289,13 +386,28 @@ class MAIProvider:
             raise GenerationError(f"{label} returned a non-JSON response") from e
 
 
+_NB2_ASPECT_RATIOS = frozenset(ALLOWED_ASPECT_RATIOS | EXTREME_ASPECT_RATIOS)
+
 PROVIDERS: dict[str, ImageProvider] = {
     p.model_id: p
     for p in (
-        GeminiProvider(),
         GeminiProvider(
-            model_id=NB2_MODEL,
-            supported_resolutions=frozenset(ALLOWED_RESOLUTIONS | {"512px"}),
+            model_id=DEFAULT_MODEL,
+            supported_resolutions=frozenset(NB2_1_RESOLUTIONS),
+            supported_aspect_ratios=_NB2_ASPECT_RATIOS,
+            supported_thinking_levels=THINKING_LEVELS,
+        ),
+        GeminiProvider(
+            model_id=FAST_MODEL,
+            supported_resolutions=frozenset(FAST_RESOLUTIONS),
+            supported_aspect_ratios=_NB2_ASPECT_RATIOS,
+            supported_thinking_levels=frozenset(),
+        ),
+        GeminiProvider(
+            model_id=PRO_MODEL,
+            supported_resolutions=frozenset(ALLOWED_RESOLUTIONS),
+            supported_aspect_ratios=frozenset(ALLOWED_ASPECT_RATIOS),
+            supported_thinking_levels=frozenset({"high"}),
         ),
         MAIProvider(),
     )
@@ -317,6 +429,26 @@ def validate_capabilities(provider: ImageProvider, aspect_ratio: str, resolution
             f"{provider.model_id} does not support aspect_ratio={aspect_ratio!r}, "
             f"resolution={resolution!r}. Supported: {provider.describe_support()}"
         )
+
+
+def validate_thinking_level(
+    provider: ImageProvider, thinking_level: Optional[str]
+) -> Optional[str]:
+    """Normalize and validate an optional thinking_level against the provider."""
+    if thinking_level is None:
+        return None
+    normalized = thinking_level.strip().lower()
+    if not normalized:
+        return None
+    supported = getattr(provider, "supported_thinking_levels", frozenset())
+    if not supported:
+        raise ValueError(f"{provider.model_id} does not support thinking_level")
+    if normalized not in supported:
+        raise ValueError(
+            f"{provider.model_id} does not support thinking_level={thinking_level!r}. "
+            f"Supported: {sorted(supported)}"
+        )
+    return normalized
 
 
 def resolve_api_key(provider: ImageProvider) -> str:
@@ -453,14 +585,18 @@ def _run_generation(
     resolution: str,
     output_dir: Path,
     reference_images: Sequence[ReferenceImage] = (),
+    thinking_level: Optional[str] = None,
 ) -> None:
     try:
         with _jobs_lock:
             _jobs[job_id]["status"] = "generating"
 
         prompt = _build_prompt(description, audience)
+        gen_kwargs: dict = {"reference_images": reference_images}
+        if thinking_level is not None:
+            gen_kwargs["thinking_level"] = thinking_level
         image_bytes = provider.generate(
-            prompt, aspect_ratio, resolution, api_key, reference_images=reference_images
+            prompt, aspect_ratio, resolution, api_key, **gen_kwargs
         )
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -486,6 +622,7 @@ def _generate_variant(
     aspect_ratio: str,
     resolution: str,
     output_dir: Path,
+    thinking_level: Optional[str] = None,
 ) -> None:
     """Generate one variant (input position ``index``) and record its outcome.
 
@@ -495,7 +632,12 @@ def _generate_variant(
     """
     try:
         prompt = _build_prompt(description, audience)
-        image_bytes = provider.generate(prompt, aspect_ratio, resolution, api_key)
+        gen_kwargs: dict = {}
+        if thinking_level is not None:
+            gen_kwargs["thinking_level"] = thinking_level
+        image_bytes = provider.generate(
+            prompt, aspect_ratio, resolution, api_key, **gen_kwargs
+        )
 
         output_dir.mkdir(parents=True, exist_ok=True)
         file_path = (
@@ -526,6 +668,7 @@ def _run_variant_job(
     aspect_ratio: str,
     resolution: str,
     output_dir: Path,
+    thinking_level: Optional[str] = None,
 ) -> None:
     """Fan a variant job out to one generation thread per description, then finalize.
 
@@ -555,6 +698,7 @@ def _run_variant_job(
                 aspect_ratio,
                 resolution,
                 output_dir,
+                thinking_level,
             ),
             daemon=True,
         )
@@ -586,13 +730,19 @@ def start_diagram_job(
     audience: Optional[str] = None,
     model: str = DEFAULT_MODEL,
     reference_images: Optional[list[str]] = None,
+    thinking_level: Optional[str] = None,
 ) -> str:
     """Start an async diagram-generation job. Returns a job_id; poll check_job_status.
 
     Args:
         description: What to draw — components, labels, relationships.
-        aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4, or 21:9.
-        resolution: 1K or 2K ("gemini-3.1-flash-image" also accepts 512px).
+        aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 4:5, 5:4, or 21:9
+            ("gemini-nano-banana-2.1" and "gemini-3.1-flash-lite-image" also
+            accept 4:1, 1:4, 8:1, and 1:8; "mai-image-2.7" supports 1:1, 16:9,
+            9:16, 4:3, 3:4, 3:2, and 2:3).
+        resolution: 1K, 2K, or 4K ("gemini-nano-banana-2.1" also accepts
+            512px; "gemini-3.1-flash-lite-image" is 1K only; "mai-image-2.7"
+            supports 1K and 2K).
         output_dir: Where to save the PNG (defaults to cwd).
         audience: Optional free-form description of the target audience.
             When provided, the description is wrapped with a frame instructing
@@ -600,21 +750,26 @@ def start_diagram_job(
             register accordingly. Skill callers (see skills/etch/SKILL.md) are
             expected to author rich audience prose; raw human-typed audience
             strings ("for developers") also work but produce weaker steering.
-        model: Image backend. "gemini-3-pro-image-preview" (default) supports
-            every aspect_ratio at 1K/2K. "gemini-3.1-flash-image" (Nano
-            Banana 2, the fast Flash model) supports every aspect_ratio at
-            512px/1K/2K. "mai-image-2.5" is ~1 MP only: it rejects 2K and
-            21:9 — use 1K with a non-ultrawide ratio.
+        model: Image backend. "gemini-nano-banana-2.1" (default) supports all
+            14 ratios at 512px/1K/2K/4K, up to 14 reference images, and
+            configurable thinking_level. "gemini-3.1-flash-lite-image" is the
+            fast 1K draft backend (all 14 ratios, 14 reference images).
+            "gemini-3-pro-image" supports 10 standard ratios at 1K/2K/4K and
+            14 reference images ("high" thinking). "mai-image-2.7" supports
+            7 ratios at 1K/2K and up to 5 reference images (no 21:9 or 4K).
         reference_images: Optional list of image file paths on disk (PNG,
             JPEG, WebP, or HEIC) to condition generation on — typically a
-            prior job's output PNG, used to refine a draft into a final
-            diagram over successive calls. Gemini-only: it accepts up to
-            ``max_reference_images`` (14) reference images. "mai-image-2.5"
-            is text-to-image only and rejects any reference images with a
-            ValueError, raised here before a job is queued.
+            prior job's output PNG or a winning variant, used to refine a
+            draft into a final diagram over successive calls. Gemini accepts
+            up to 14 reference images; "mai-image-2.7" accepts up to 5.
+        thinking_level: Optional reasoning depth ("minimal", "medium", or
+            "high") on "gemini-nano-banana-2.1" ("gemini-3-pro-image" accepts
+            only "high"; "gemini-3.1-flash-lite-image" and "mai-image-2.7"
+            reject it). Omit to use the model's default.
     """
     provider = resolve_provider(model)
     validate_capabilities(provider, aspect_ratio, resolution)
+    normalized_thinking = validate_thinking_level(provider, thinking_level)
     api_key = resolve_api_key(provider)
 
     # Validate audience eagerly: raises ValueError if over cap, before queuing.
@@ -630,19 +785,23 @@ def start_diagram_job(
     with _jobs_lock:
         _jobs[job_id] = {"status": "queued", "created": datetime.now()}
 
+    run_args = (
+        job_id,
+        provider,
+        api_key,
+        description,
+        audience,
+        aspect_ratio,
+        resolution,
+        out_dir,
+        loaded_references,
+    )
+    run_kwargs = {"thinking_level": normalized_thinking} if normalized_thinking is not None else {}
+
     threading.Thread(
         target=_run_generation,
-        args=(
-            job_id,
-            provider,
-            api_key,
-            description,
-            audience,
-            aspect_ratio,
-            resolution,
-            out_dir,
-            loaded_references,
-        ),
+        args=run_args,
+        kwargs=run_kwargs,
         daemon=True,
     ).start()
 
@@ -653,10 +812,11 @@ def start_diagram_job(
 def start_variant_job(
     descriptions: list[str],
     aspect_ratio: str = "16:9",
-    resolution: str = "512px",
+    resolution: str = "1K",
     output_dir: Optional[str] = None,
     audience: Optional[str] = None,
-    model: str = NB2_MODEL,
+    model: str = FAST_MODEL,
+    thinking_level: Optional[str] = None,
 ) -> str:
     """Start an async job generating one image per composition description.
 
@@ -664,32 +824,40 @@ def start_variant_job(
     grouping, and emphasis — and pass them as ``descriptions``; one image is
     generated per entry, concurrently, under a single job_id. Repeating the
     same string is allowed: the models are seedless, so each repeat is an
-    independent roll. Defaults to Nano Banana 2 at 512px so the picked variant
-    can then be refined on the SAME model with
-    start_diagram_job(model="gemini-3.1-flash-image", reference_images=[pick]).
+    independent roll. Defaults to Nano Banana 2 Lite
+    (``gemini-3.1-flash-lite-image``) at 1K for fast option generation; once
+    you pick a winner, render the high-detail final with
+    ``start_diagram_job(model="gemini-nano-banana-2.1", resolution="2K",
+    thinking_level="high", reference_images=[pick])``.
 
     Args:
         descriptions: 1..5 prompts, one distinct composition each. Results are
             tracked in input order, so each saved path maps back to the
             composition that produced it.
-        aspect_ratio: 1:1, 16:9, 9:16, 4:3, 3:4, or 21:9 (shared by all
-            variants).
-        resolution: 512px (default), 1K, or 2K on "gemini-3.1-flash-image";
-            other models keep their own tiers ("gemini-3-pro-image-preview"
-            is 1K/2K only and rejects 512px).
+        aspect_ratio: Aspect ratio shared by all variants (all 14 ratios on
+            "gemini-3.1-flash-lite-image" and "gemini-nano-banana-2.1"; 10 on
+            Pro; 7 on "mai-image-2.7").
+        resolution: 1K (default on "gemini-3.1-flash-lite-image", which is 1K
+            only); other models keep their own tiers ("gemini-nano-banana-2.1"
+            supports 512px/1K/2K/4K, "gemini-3-pro-image" supports 1K/2K/4K,
+            "mai-image-2.7" supports 1K/2K).
         output_dir: Where to save the PNGs (defaults to cwd). Each variant
             gets its own file; filenames carry the 1-based variant index.
         audience: Optional free-form description of the target audience; each
             description is individually wrapped with the same audience frame
             (see start_diagram_job).
         model: Image backend used for every variant in the job (default
-            "gemini-3.1-flash-image", Nano Banana 2).
+            "gemini-3.1-flash-lite-image", Nano Banana 2 Lite).
+        thinking_level: Optional reasoning depth ("minimal", "medium", or
+            "high") on "gemini-nano-banana-2.1" ("gemini-3.1-flash-lite-image"
+            and "mai-image-2.7" reject it). Omit to use model default.
 
     Returns a job_id; poll check_job_status for k/n progress and, on
     completion, the saved paths in input order.
     """
     provider = resolve_provider(model)
     validate_capabilities(provider, aspect_ratio, resolution)
+    normalized_thinking = validate_thinking_level(provider, thinking_level)
     if not 1 <= len(descriptions) <= MAX_VARIANTS:
         raise ValueError(
             f"descriptions must contain between 1 and {MAX_VARIANTS} "
@@ -718,18 +886,24 @@ def start_variant_job(
             "variant_errors": [None] * total,
         }
 
+    variant_args = (
+        job_id,
+        provider,
+        api_key,
+        list(descriptions),
+        audience,
+        aspect_ratio,
+        resolution,
+        out_dir,
+    )
+    variant_kwargs = (
+        {"thinking_level": normalized_thinking} if normalized_thinking is not None else {}
+    )
+
     threading.Thread(
         target=_run_variant_job,
-        args=(
-            job_id,
-            provider,
-            api_key,
-            list(descriptions),
-            audience,
-            aspect_ratio,
-            resolution,
-            out_dir,
-        ),
+        args=variant_args,
+        kwargs=variant_kwargs,
         daemon=True,
     ).start()
 

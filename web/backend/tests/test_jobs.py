@@ -157,6 +157,59 @@ def test_no_reference_images_field_behaves_as_before():
     assert jobs_cache[job_id]["imageUrl"].startswith("/static/")
 
 
+def test_thinking_level_invalid_marks_job_failed(monkeypatch):
+    """Unsupported thinking_level fails validation before _run_generation runs."""
+    run_generation_called = {"value": False}
+
+    def fake_run_generation(**kwargs):
+        run_generation_called["value"] = True
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "real-key-not-mock")
+    monkeypatch.setattr(etch, "_run_generation", fake_run_generation)
+
+    job_id = "test-job-thinking-fail"
+    jobs_cache[job_id] = {"status": "queued", "error": None}
+    req = DiagramRequest(
+        description="draw a box",
+        model="gemini-3-pro-image",
+        thinking_level="minimal",
+    )
+    execute_generation_task(job_id, req)
+
+    assert jobs_cache[job_id]["status"] == "failed"
+    assert "thinking_level" in jobs_cache[job_id]["error"]
+    assert run_generation_called["value"] is False
+
+
+def test_thinking_level_normalized_and_threaded_into_run_generation(monkeypatch):
+    """Valid thinking_level is normalized and passed to etch._run_generation."""
+    captured = {}
+
+    def fake_run_generation(**kwargs):
+        captured["thinking_level"] = kwargs.get("thinking_level")
+        with etch._jobs_lock:
+            etch._jobs[kwargs["job_id"]] = {
+                "status": "complete",
+                "created": etch.datetime.now(),
+                "file_path": "diagram_unused.png",
+            }
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "real-key-not-mock")
+    monkeypatch.setattr(etch, "_run_generation", fake_run_generation)
+
+    job_id = "test-job-thinking-ok"
+    jobs_cache[job_id] = {"status": "queued", "error": None}
+    req = DiagramRequest(
+        description="draw a box",
+        model="gemini-nano-banana-2.1",
+        thinking_level=" HIGH ",
+    )
+    execute_generation_task(job_id, req)
+
+    assert captured["thinking_level"] == "high"
+    assert jobs_cache[job_id]["status"] == "complete"
+
+
 def test_reference_images_ignored_in_mock_mode():
     """Mock mode (no key configured / key == 'mock') never calls the provider,
     so reference_images must not be loaded or cause a failure there — even a
@@ -174,3 +227,56 @@ def test_reference_images_ignored_in_mock_mode():
 
     assert jobs_cache[job_id]["status"] == "complete"
     assert jobs_cache[job_id]["imageUrl"].startswith("/static/")
+
+
+def test_thinking_level_invalid_marks_job_failed(monkeypatch):
+    """Unsupported thinking_level fails validation before _run_generation runs."""
+    run_generation_called = {"value": False}
+
+    def fake_run_generation(**kwargs):
+        run_generation_called["value"] = True
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "real-key-not-mock")
+    monkeypatch.setattr(etch, "_run_generation", fake_run_generation)
+
+    job_id = "test-job-thinking-fail"
+    jobs_cache[job_id] = {"status": "queued", "error": None}
+    req = DiagramRequest(
+        description="draw a box",
+        model="gemini-3-pro-image",
+        thinking_level="minimal",
+    )
+    execute_generation_task(job_id, req)
+
+    assert jobs_cache[job_id]["status"] == "failed"
+    assert "thinking_level" in jobs_cache[job_id]["error"]
+    assert run_generation_called["value"] is False
+
+
+def test_thinking_level_normalized_and_threaded_into_run_generation(monkeypatch):
+    """Valid thinking_level is normalized and passed to etch._run_generation."""
+    captured = {}
+
+    def fake_run_generation(**kwargs):
+        captured["thinking_level"] = kwargs.get("thinking_level")
+        with etch._jobs_lock:
+            etch._jobs[kwargs["job_id"]] = {
+                "status": "complete",
+                "created": etch.datetime.now(),
+                "file_path": "diagram_unused.png",
+            }
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "real-key-not-mock")
+    monkeypatch.setattr(etch, "_run_generation", fake_run_generation)
+
+    job_id = "test-job-thinking-ok"
+    jobs_cache[job_id] = {"status": "queued", "error": None}
+    req = DiagramRequest(
+        description="draw a box",
+        model="gemini-nano-banana-2.1",
+        thinking_level=" HIGH ",
+    )
+    execute_generation_task(job_id, req)
+
+    assert captured["thinking_level"] == "high"
+    assert jobs_cache[job_id]["status"] == "complete"

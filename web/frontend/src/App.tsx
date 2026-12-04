@@ -15,7 +15,7 @@ const App: React.FC = () => {
     audience: '',
     codebase_path: '', // Defaults to backend execution root
     use_codebase: false, // Default to false for lightweight/failsafe generations out-of-the-box
-    model: 'gemini-3-pro-image-preview', // Backend default model
+    model: 'gemini-nano-banana-2.1', // Backend default model
   });
 
   useEffect(() => {

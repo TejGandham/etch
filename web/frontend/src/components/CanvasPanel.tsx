@@ -11,8 +11,12 @@ export interface DiagramItem {
   created_at: string;
 }
 
-// Supported model identifiers. Keep in lockstep with the backend (DiagramRequest.model).
-export type ModelId = 'gemini-3-pro-image-preview' | 'mai-image-2.5';
+// Supported model identifiers. Keep in lockstep with the backend (etch.PROVIDERS).
+export type ModelId =
+  | 'gemini-nano-banana-2.1'
+  | 'gemini-3.1-flash-lite-image'
+  | 'gemini-3-pro-image'
+  | 'mai-image-2.7';
 
 interface ModelCapability {
   label: string;
@@ -20,20 +24,59 @@ interface ModelCapability {
   resolutions: string[];
 }
 
+const STANDARD_RATIOS = ['16:9', '1:1', '9:16', '4:3', '3:4', '3:2', '2:3', '4:5', '5:4', '21:9'];
+const NB2_RATIOS = [...STANDARD_RATIOS, '4:1', '1:4', '8:1', '1:8'];
+const PRO_RESOLUTIONS = ['1K', '2K', '4K'];
+const NB2_1_RESOLUTIONS = ['512px', '1K', '2K', '4K'];
+
 // Client-side single source of truth for per-model capabilities. Mirrors the backend
 // validation exactly so the UI prevents unsupported combos rather than relying on a
 // FAILED job response.
 export const CAPABILITIES: Record<ModelId, ModelCapability> = {
-  'gemini-3-pro-image-preview': {
-    label: 'Gemini 3 Pro',
-    aspect_ratios: ['16:9', '1:1', '9:16', '4:3', '3:4', '21:9'],
-    resolutions: ['1K', '2K'],
+  'gemini-nano-banana-2.1': {
+    label: 'Nano Banana 2.1 (Default)',
+    aspect_ratios: NB2_RATIOS,
+    resolutions: NB2_1_RESOLUTIONS,
   },
-  'mai-image-2.5': {
-    label: 'MAI-Image-2.5',
-    aspect_ratios: ['16:9', '1:1', '9:16', '4:3', '3:4'],
+  'gemini-3.1-flash-lite-image': {
+    label: 'Nano Banana 2 Lite (Fast)',
+    aspect_ratios: NB2_RATIOS,
     resolutions: ['1K'],
   },
+  'gemini-3-pro-image': {
+    label: 'Gemini 3 Pro (Nano Banana Pro)',
+    aspect_ratios: STANDARD_RATIOS,
+    resolutions: PRO_RESOLUTIONS,
+  },
+  'mai-image-2.7': {
+    label: 'MAI-Image-2.7',
+    aspect_ratios: ['16:9', '1:1', '9:16', '4:3', '3:4', '3:2', '2:3'],
+    resolutions: ['1K', '2K'],
+  },
+};
+
+const RATIO_LABELS: Record<string, string> = {
+  '16:9': '16:9 (Widescreen)',
+  '1:1': '1:1 (Square)',
+  '9:16': '9:16 (Vertical)',
+  '4:3': '4:3 (Classic)',
+  '3:4': '3:4 (Portrait)',
+  '3:2': '3:2 (Editorial Landscape)',
+  '2:3': '2:3 (Editorial Portrait)',
+  '4:5': '4:5 (Social Card)',
+  '5:4': '5:4 (Print Card)',
+  '21:9': '21:9 (Ultrawide)',
+  '4:1': '4:1 (Wide Banner)',
+  '1:4': '1:4 (Tall Scroll)',
+  '8:1': '8:1 (Panoramic Strip)',
+  '1:8': '1:8 (Vertical Strip)',
+};
+
+const RESOLUTION_LABELS: Record<string, string> = {
+  '512px': '512px Fast Draft',
+  '1K': '1K Standard',
+  '2K': '2K High-Definition',
+  '4K': '4K Ultra-Crisp',
 };
 
 interface CanvasPanelProps {
@@ -60,11 +103,11 @@ export const CanvasPanel: React.FC<CanvasPanelProps> = ({
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
-  // Resolve the active model's capabilities (fall back to Gemini for any unknown id).
+  // Resolve the active model's capabilities (fall back to Nano Banana 2.1 for any unknown id).
   const activeModel: ModelId =
     (config.model as ModelId) in CAPABILITIES
       ? (config.model as ModelId)
-      : 'gemini-3-pro-image-preview';
+      : 'gemini-nano-banana-2.1';
   const caps = CAPABILITIES[activeModel];
 
   const handleDownload = () => {
@@ -114,8 +157,11 @@ export const CanvasPanel: React.FC<CanvasPanelProps> = ({
             value={config.model}
             onChange={(e) => onChangeConfig('model', e.target.value)}
           >
-            <option value="gemini-3-pro-image-preview">Gemini 3 Pro</option>
-            <option value="mai-image-2.5">MAI-Image-2.5</option>
+            {(Object.keys(CAPABILITIES) as ModelId[]).map((id) => (
+              <option key={id} value={id}>
+                {CAPABILITIES[id].label}
+              </option>
+            ))}
           </select>
         </div>
 
@@ -126,14 +172,15 @@ export const CanvasPanel: React.FC<CanvasPanelProps> = ({
             value={config.aspect_ratio}
             onChange={(e) => onChangeConfig('aspect_ratio', e.target.value)}
           >
-            <option value="16:9">16:9 (Widescreen)</option>
-            <option value="1:1">1:1 (Square)</option>
-            <option value="9:16">9:16 (Vertical)</option>
-            <option value="4:3">4:3 (Classic)</option>
-            <option value="3:4">3:4 (Portrait)</option>
-            <option value="21:9" disabled={!caps.aspect_ratios.includes('21:9')}>
-              21:9 (Ultrawide){caps.aspect_ratios.includes('21:9') ? '' : ' — Gemini 3 Pro only'}
-            </option>
+            {NB2_RATIOS.map((ratio) => {
+              const supported = caps.aspect_ratios.includes(ratio);
+              return (
+                <option key={ratio} value={ratio} disabled={!supported}>
+                  {RATIO_LABELS[ratio] ?? ratio}
+                  {supported ? '' : ` — unsupported on ${caps.label}`}
+                </option>
+              );
+            })}
           </select>
         </div>
 
@@ -144,10 +191,15 @@ export const CanvasPanel: React.FC<CanvasPanelProps> = ({
             value={config.resolution}
             onChange={(e) => onChangeConfig('resolution', e.target.value)}
           >
-            <option value="1K">1K Standard</option>
-            <option value="2K" disabled={!caps.resolutions.includes('2K')}>
-              2K High-Definition{caps.resolutions.includes('2K') ? '' : ' — Gemini 3 Pro only'}
-            </option>
+            {NB2_1_RESOLUTIONS.map((res) => {
+              const supported = caps.resolutions.includes(res);
+              return (
+                <option key={res} value={res} disabled={!supported}>
+                  {RESOLUTION_LABELS[res] ?? res}
+                  {supported ? '' : ` — unsupported on ${caps.label}`}
+                </option>
+              );
+            })}
           </select>
         </div>
 

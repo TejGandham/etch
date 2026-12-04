@@ -125,13 +125,18 @@ class DiagramRequest(BaseModel):
     codebase_path: Optional[str] = None
     model: str = etch.DEFAULT_MODEL
     reference_images: Optional[list[str]] = None
+    thinking_level: Optional[str] = None
 
 def execute_generation_task(job_id: str, req: DiagramRequest):
     try:
         jobs_cache[job_id]["status"] = "generating"
         
         # standard technical drawing directive
-        drawing_prefix = "Generate a clear, high-quality, professional technical system architecture diagram of the following:"
+        drawing_prefix = (
+            "Generate a detailed, crisp technical system architecture diagram with clean "
+            "ink/vector linework, clear component boundaries, directional connectors, and "
+            "accurately spelled legible labels for the following:"
+        )
         
         # Inject codebase context if supplied
         if req.codebase_path:
@@ -149,10 +154,11 @@ def execute_generation_task(job_id: str, req: DiagramRequest):
         else:
             full_description = f"{drawing_prefix} {req.description}"
         
-        # Resolve the selected provider and reject unsupported size combos up front.
+        # Resolve the selected provider and reject unsupported size / thinking combos up front.
         try:
             provider = etch.resolve_provider(req.model)
             etch.validate_capabilities(provider, req.aspect_ratio, req.resolution)
+            normalized_thinking = etch.validate_thinking_level(provider, req.thinking_level)
         except ValueError as e:
             jobs_cache[job_id]["status"] = "failed"
             jobs_cache[job_id]["error"] = str(e)
@@ -200,7 +206,8 @@ def execute_generation_task(job_id: str, req: DiagramRequest):
             aspect_ratio=req.aspect_ratio,
             resolution=req.resolution,
             output_dir=OUTPUT_DIR,
-            reference_images=loaded_references
+            reference_images=loaded_references,
+            thinking_level=normalized_thinking,
         )
         
         # Check output

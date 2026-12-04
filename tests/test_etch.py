@@ -74,12 +74,16 @@ def test_build_prompt_accepts_audience_at_cap():
 # --- Provider seam ---------------------------------------------------------
 
 
-def test_default_model_is_gemini_and_supports_legacy_defaults():
-    """Backward-compat: the default model must accept etch's current default request."""
+def test_default_model_is_nb2_1_and_supports_legacy_defaults():
+    """Default model is gemini-nano-banana-2.1 and accepts 16:9 2K."""
+    assert etch.DEFAULT_MODEL == "gemini-nano-banana-2.1"
+    assert etch.FAST_MODEL == "gemini-3.1-flash-lite-image"
     provider = etch.resolve_provider(etch.DEFAULT_MODEL)
-    assert provider.model_id == "gemini-3-pro-image-preview"
+    assert provider.model_id == "gemini-nano-banana-2.1"
     assert provider.key_env_var == "GOOGLE_API_KEY"
-    assert provider.supports("16:9", "2K")  # the existing default (aspect_ratio, resolution)
+    assert provider.supports("16:9", "2K")
+    assert provider.supports("16:9", "4K")
+    assert provider.supports("16:9", "512px")
 
 
 def test_resolve_provider_unknown_raises():
@@ -87,51 +91,62 @@ def test_resolve_provider_unknown_raises():
         etch.resolve_provider("does-not-exist")
 
 
-def test_gemini_supports_full_matrix():
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
-    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "21:9"]:
-        for res in ["1K", "2K"]:
+def test_old_models_are_not_registered():
+    for legacy_id in ("gemini-3-pro-image-preview", "gemini-3.1-flash-image", "mai-image-2.5"):
+        with pytest.raises(ValueError, match="unknown model"):
+            etch.resolve_provider(legacy_id)
+
+
+def test_gemini_pro_supports_standard_matrix():
+    g = etch.resolve_provider("gemini-3-pro-image")
+    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9"]:
+        for res in ["1K", "2K", "4K"]:
             assert g.supports(ar, res), f"{ar} {res}"
+    for extreme_ar in ["4:1", "1:4", "8:1", "1:8"]:
+        assert not g.supports(extreme_ar, "2K"), f"Pro should reject {extreme_ar}"
 
 
-def test_mai_rejects_2k_and_ultrawide():
-    """MAI is ~1 MP only: 2K (4x over cap) and 21:9 (>1.37 MP) are unsupported."""
-    m = etch.resolve_provider("mai-image-2.5")
-    assert not m.supports("16:9", "2K")
-    assert not m.supports("1:1", "2K")
+def test_mai_rejects_4k_and_ultrawide():
+    """MAI-Image-2.7 supports 1K/2K across 7 ratios; 4K and 21:9 are unsupported."""
+    m = etch.resolve_provider("mai-image-2.7")
+    assert not m.supports("16:9", "4K")
+    assert not m.supports("1:1", "4K")
     assert not m.supports("21:9", "1K")
     assert not m.supports("21:9", "2K")
 
 
-def test_mai_supports_1k_non_wide_ratios():
-    m = etch.resolve_provider("mai-image-2.5")
-    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4"]:
-        assert m.supports(ar, "1K"), ar
+def test_mai_supports_1k_and_2k_across_seven_ratios():
+    m = etch.resolve_provider("mai-image-2.7")
+    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]:
+        for res in ["1K", "2K"]:
+            assert m.supports(ar, res), f"{ar} {res}"
 
 
 def test_mai_size_map_obeys_hard_limits():
-    """Single source of truth: every mapped size satisfies MAI's documented limits."""
-    m = etch.resolve_provider("mai-image-2.5")
+    """Single source of truth: every mapped size satisfies MAI-2.7 limits."""
+    m = etch.resolve_provider("mai-image-2.7")
     assert m._SIZE_MAP, "size map must not be empty"
     for (ar, res), (w, h) in m._SIZE_MAP.items():
         assert w >= 768 and h >= 768, f"{ar} {res} -> {w}x{h} below 768 floor"
-        assert w * h <= 1_048_576, f"{ar} {res} -> {w}x{h} exceeds 1 MP cap"
+        assert w % 16 == 0 and h % 16 == 0, f"{ar} {res} -> {w}x{h} not multiple of 16"
+        cap = 1_048_576 if res == "1K" else 4_194_304
+        assert w * h <= cap, f"{ar} {res} -> {w}x{h} exceeds {cap} pixel cap"
 
 
 def test_validate_capabilities_rejects_with_clear_message():
-    m = etch.resolve_provider("mai-image-2.5")
+    m = etch.resolve_provider("mai-image-2.7")
     with pytest.raises(ValueError, match="does not support"):
         etch.validate_capabilities(m, "21:9", "2K")
 
 
 def test_validate_capabilities_passes_for_supported_combo():
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     assert etch.validate_capabilities(g, "16:9", "2K") is None  # no raise
 
 
 def test_resolve_api_key_missing_raises(monkeypatch):
     """Fail-fast: a missing key for the selected provider raises before any work."""
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="GOOGLE_API_KEY"):
         etch.resolve_api_key(g)
@@ -164,38 +179,55 @@ def test_mai_openrouter_transport_uses_openrouter_key():
     assert p.key_env_var == "OPENROUTER_API_KEY"
     # Same capability surface as the Foundry transport.
     assert p.supports("16:9", "1K")
+    assert p.supports("16:9", "2K")
     assert not p.supports("21:9", "1K")
-    assert not p.supports("16:9", "2K")
+    assert not p.supports("16:9", "4K")
 
 
-def test_mai_openrouter_builds_chat_request_and_decodes_data_url(monkeypatch):
+def test_mai_openrouter_builds_image_request_and_decodes_b64_json(monkeypatch):
     captured = {}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(url, headers, timeout, json=None, data=None, files=None):
         captured.update(url=url, headers=headers, json=json)
-        return _FakeResp(
-            {"choices": [{"message": {"images": [
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_PNG_B64}"}}
-            ]}}]}
-        )
+        return _FakeResp({"data": [{"b64_json": _PNG_B64}]})
 
     monkeypatch.setattr(etch.httpx, "post", fake_post)
     p = etch.MAIProvider(transport="openrouter")
-    out = p.generate("draw a box", "16:9", "1K", "sk-or-test")
+    out = p.generate("draw a box", "16:9", "2K", "sk-or-test")
 
     assert out == base64.b64decode(_PNG_B64)
-    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert captured["url"] == "https://openrouter.ai/api/v1/images"
     assert captured["headers"]["Authorization"] == "Bearer sk-or-test"
-    assert captured["json"]["model"] == "microsoft/mai-image-2.5"
-    assert captured["json"]["modalities"] == ["image"]
-    assert captured["json"]["image_config"]["aspect_ratio"] == "16:9"
-    assert captured["json"]["messages"][0]["content"] == "draw a box"
+    assert captured["json"] == {
+        "model": "microsoft/mai-image-2.7",
+        "prompt": "draw a box",
+        "aspect_ratio": "16:9",
+        "resolution": "2K",
+        "response_format": "b64_json",
+    }
+
+
+def test_mai_openrouter_includes_input_references_when_supplied(monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers, timeout, json=None, data=None, files=None):
+        captured.update(url=url, headers=headers, json=json)
+        return _FakeResp({"data": [{"b64_json": _PNG_B64}]})
+
+    monkeypatch.setattr(etch.httpx, "post", fake_post)
+    p = etch.MAIProvider(transport="openrouter")
+    refs = [etch.ReferenceImage(b"ref-bytes", "image/png")]
+    out = p.generate("refine this", "16:9", "1K", "sk-or-test", reference_images=refs)
+
+    assert out == base64.b64decode(_PNG_B64)
+    expected_b64 = base64.b64encode(b"ref-bytes").decode("ascii")
+    assert captured["json"]["input_references"] == [f"data:image/png;base64,{expected_b64}"]
 
 
 def test_mai_openrouter_no_image_raises(monkeypatch):
     monkeypatch.setattr(
         etch.httpx, "post",
-        lambda url, headers, json, timeout: _FakeResp({"choices": [{"message": {"content": "no"}}]}),
+        lambda url, headers, timeout, json=None, data=None, files=None: _FakeResp({"data": []}),
     )
     p = etch.MAIProvider(transport="openrouter")
     with pytest.raises(etch.GenerationError, match="NO_IMAGE"):
@@ -205,13 +237,13 @@ def test_mai_openrouter_no_image_raises(monkeypatch):
 def test_mai_foundry_builds_request_and_decodes_b64json(monkeypatch):
     captured = {}
 
-    def fake_post(url, headers, json, timeout):
+    def fake_post(url, headers, timeout, json=None, data=None, files=None):
         captured.update(url=url, headers=headers, json=json)
         return _FakeResp({"data": [{"b64_json": _PNG_B64}]})
 
     monkeypatch.setattr(etch.httpx, "post", fake_post)
     p = etch.MAIProvider(
-        transport="foundry", endpoint="https://res.services.ai.azure.com", deployment="MAI-Image-2.5"
+        transport="foundry", endpoint="https://res.services.ai.azure.com", deployment="MAI-Image-2.7"
     )
     out = p.generate("draw a box", "16:9", "1K", "azkey")
 
@@ -219,8 +251,41 @@ def test_mai_foundry_builds_request_and_decodes_b64json(monkeypatch):
     assert captured["url"] == "https://res.services.ai.azure.com/mai/v1/images/generations"
     assert captured["headers"]["api-key"] == "azkey"
     assert captured["json"] == {
-        "model": "MAI-Image-2.5", "prompt": "draw a box", "width": 1360, "height": 768,
+        "model": "MAI-Image-2.7",
+        "prompt": "draw a box",
+        "width": 1360,
+        "height": 768,
+        "output_format": "png",
     }
+
+
+def test_mai_foundry_with_references_uses_multipart_edits_endpoint(monkeypatch):
+    captured = {}
+
+    def fake_post(url, headers, timeout, json=None, data=None, files=None):
+        captured.update(url=url, headers=headers, json=json, data=data, files=files)
+        return _FakeResp({"data": [{"b64_json": _PNG_B64}]})
+
+    monkeypatch.setattr(etch.httpx, "post", fake_post)
+    p = etch.MAIProvider(
+        transport="foundry", endpoint="https://res.services.ai.azure.com", deployment="MAI-Image-2.7"
+    )
+    refs = [etch.ReferenceImage(b"ref-1", "image/png"), etch.ReferenceImage(b"ref-2", "image/jpeg")]
+    out = p.generate("refine this", "16:9", "2K", "azkey", reference_images=refs)
+
+    assert out == base64.b64decode(_PNG_B64)
+    assert captured["url"] == "https://res.services.ai.azure.com/mai/v1/images/edits"
+    assert captured["headers"] == {"api-key": "azkey"}
+    assert captured["json"] is None
+    assert captured["data"] == {
+        "model": "MAI-Image-2.7",
+        "prompt": "refine this",
+        "width": "2720",
+        "height": "1536",
+    }
+    assert len(captured["files"]) == 2
+    assert captured["files"][0] == ("image", ("ref_0.png", b"ref-1", "image/png"))
+    assert captured["files"][1] == ("image", ("ref_1.jpg", b"ref-2", "image/jpeg"))
 
 
 def test_mai_foundry_missing_endpoint_raises():
@@ -233,13 +298,13 @@ def test_mai_foundry_missing_endpoint_raises():
 
 
 def test_gemini_max_reference_images_is_14():
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     assert g.max_reference_images == 14
 
 
-def test_mai_max_reference_images_is_0():
-    m = etch.resolve_provider("mai-image-2.5")
-    assert m.max_reference_images == 0
+def test_mai_max_reference_images_is_5():
+    m = etch.resolve_provider("mai-image-2.7")
+    assert m.max_reference_images == 5
 
 
 def test_gemini_generate_without_references_is_byte_identical_to_baseline(monkeypatch):
@@ -262,7 +327,7 @@ def test_gemini_generate_without_references_is_byte_identical_to_baseline(monkey
             return etch.types.GenerateContentResponse(candidates=[candidate])
 
     monkeypatch.setattr(etch.genai, "Client", _Client)
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     out = g.generate("draw a box", "16:9", "2K", "gk")
 
     assert out == base64.b64decode(_PNG_B64)
@@ -292,7 +357,7 @@ def test_gemini_generate_with_references_includes_image_parts(monkeypatch):
             return etch.types.GenerateContentResponse(candidates=[candidate])
 
     monkeypatch.setattr(etch.genai, "Client", _Client)
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     refs = [
         etch.ReferenceImage(b"fake-png-bytes-1", "image/png"),
         etch.ReferenceImage(b"fake-png-bytes-2", "image/jpeg"),
@@ -312,38 +377,27 @@ def test_gemini_generate_with_references_includes_image_parts(monkeypatch):
     assert {p.inline_data.mime_type for p in image_parts} == {"image/png", "image/jpeg"}
 
 
-def test_mai_generate_raises_when_reference_images_supplied():
+def test_mai_generate_raises_when_over_5_reference_images():
     p = etch.MAIProvider(transport="foundry", endpoint="https://res.services.ai.azure.com")
-    refs = [etch.ReferenceImage(b"data", "image/png")]
-    with pytest.raises(etch.GenerationError, match="does not support"):
+    refs = [etch.ReferenceImage(b"data", "image/png")] * 6
+    with pytest.raises(etch.GenerationError, match="at most 5"):
         p.generate("x", "1:1", "1K", "k", reference_images=refs)
 
 
-def test_mai_generate_unaffected_when_no_reference_images(monkeypatch):
-    """Existing MAI transport behavior is unchanged when reference_images is omitted."""
-    monkeypatch.setattr(
-        etch.httpx, "post",
-        lambda url, headers, json, timeout: _FakeResp({"data": [{"b64_json": _PNG_B64}]}),
-    )
-    p = etch.MAIProvider(transport="foundry", endpoint="https://res.services.ai.azure.com")
-    out = p.generate("draw a box", "16:9", "1K", "azkey")
-    assert out == base64.b64decode(_PNG_B64)
-
-
 def test_load_reference_images_empty_paths_returns_empty_list():
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     assert etch._load_reference_images([], g) == []
 
 
 def test_load_reference_images_missing_file_raises(tmp_path):
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     missing = str(tmp_path / "does-not-exist.png")
     with pytest.raises(ValueError, match="cannot read"):
         etch._load_reference_images([missing], g)
 
 
 def test_load_reference_images_unsupported_format_raises(tmp_path):
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     bad_file = tmp_path / "not-an-image.txt"
     bad_file.write_bytes(b"just some text, not an image")
     with pytest.raises(ValueError, match="not a supported format"):
@@ -351,7 +405,7 @@ def test_load_reference_images_unsupported_format_raises(tmp_path):
 
 
 def test_load_reference_images_over_provider_max_raises(tmp_path):
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     png_bytes = base64.b64decode(_PNG_B64)
     paths = []
     for i in range(g.max_reference_images + 1):
@@ -362,18 +416,21 @@ def test_load_reference_images_over_provider_max_raises(tmp_path):
         etch._load_reference_images(paths, g)
 
 
-def test_load_reference_images_provider_with_max_zero_raises(tmp_path):
-    m = etch.resolve_provider("mai-image-2.5")
+def test_load_reference_images_mai_rejects_over_5(tmp_path):
+    m = etch.resolve_provider("mai-image-2.7")
     png_bytes = base64.b64decode(_PNG_B64)
-    f = tmp_path / "ref.png"
-    f.write_bytes(png_bytes)
-    with pytest.raises(ValueError, match="does not support reference-image conditioning"):
-        etch._load_reference_images([str(f)], m)
+    paths = []
+    for i in range(m.max_reference_images + 1):
+        f = tmp_path / f"ref_{i}.png"
+        f.write_bytes(png_bytes)
+        paths.append(str(f))
+    with pytest.raises(ValueError, match="at most 5"):
+        etch._load_reference_images(paths, m)
 
 
 def test_load_reference_images_oversized_file_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(etch, "MAX_REFERENCE_IMAGE_BYTES", 10)
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     f = tmp_path / "ref.png"
     f.write_bytes(base64.b64decode(_PNG_B64))  # well over 10 bytes
     with pytest.raises(ValueError, match="exceeding"):
@@ -381,7 +438,7 @@ def test_load_reference_images_oversized_file_raises(tmp_path, monkeypatch):
 
 
 def test_load_reference_images_valid_png_returns_bytes_and_mime(tmp_path):
-    g = etch.resolve_provider("gemini-3-pro-image-preview")
+    g = etch.resolve_provider("gemini-nano-banana-2.1")
     png_bytes = base64.b64decode(_PNG_B64)
     f = tmp_path / "ref.png"
     f.write_bytes(png_bytes)
@@ -500,31 +557,34 @@ def test_start_diagram_job_threads_reference_image_paths(monkeypatch, tmp_path):
     assert all(r == etch.ReferenceImage(png_bytes, "image/png") for r in refs)
 
 
-def test_start_diagram_job_rejects_references_for_unsupported_provider_before_queuing(
+def test_start_diagram_job_rejects_too_many_references_before_queuing(
     monkeypatch, tmp_path
 ):
-    """A provider with max_reference_images == 0 must raise ValueError before any job is queued."""
+    """Exceeding a provider's reference limit must raise ValueError before queuing."""
     monkeypatch.setenv("MAI_API_KEY", "mk")
     monkeypatch.setenv("MAI_ENDPOINT", "https://res.services.ai.azure.com")
 
     png_bytes = base64.b64decode(_PNG_B64)
-    f = tmp_path / "ref.png"
-    f.write_bytes(png_bytes)
+    paths = []
+    for i in range(6):
+        f = tmp_path / f"ref_{i}.png"
+        f.write_bytes(png_bytes)
+        paths.append(str(f))
 
     jobs_before = dict(etch._jobs)
-    with pytest.raises(ValueError, match="does not support reference-image conditioning"):
+    with pytest.raises(ValueError, match="at most 5"):
         etch.start_diagram_job(
             "draw a box",
             aspect_ratio="1:1",
             resolution="1K",
             output_dir=str(tmp_path),
-            model="mai-image-2.5",
-            reference_images=[str(f)],
+            model="mai-image-2.7",
+            reference_images=paths,
         )
     assert etch._jobs == jobs_before
 
 
-# --- Nano Banana 2 (gemini-3.1-flash-image) ----------------------------------
+# --- Nano Banana 2.1, Flash-Lite, and Pro ------------------------------------
 
 
 def _fake_gemini_client(captured):
@@ -549,72 +609,89 @@ def _fake_gemini_client(captured):
     return _Client
 
 
-def test_providers_registry_lists_both_gemini_models_and_mai():
+def test_providers_registry_lists_current_models_only():
     assert set(etch.PROVIDERS) == {
-        "gemini-3-pro-image-preview",
-        "gemini-3.1-flash-image",
-        "mai-image-2.5",
+        "gemini-nano-banana-2.1",
+        "gemini-3.1-flash-lite-image",
+        "gemini-3-pro-image",
+        "mai-image-2.7",
     }
 
 
-def test_resolve_provider_nb2_returns_gemini_backed_provider():
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    assert isinstance(nb2, etch.GeminiProvider)
-    assert nb2.model_id == "gemini-3.1-flash-image"
-    assert nb2.key_env_var == "GOOGLE_API_KEY"
+def test_resolve_provider_fast_lite_returns_gemini_backed_provider():
+    fast = etch.resolve_provider("gemini-3.1-flash-lite-image")
+    assert isinstance(fast, etch.GeminiProvider)
+    assert fast.model_id == "gemini-3.1-flash-lite-image"
+    assert fast.key_env_var == "GOOGLE_API_KEY"
 
 
-def test_nb2_supports_512px_and_full_matrix():
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "21:9"]:
-        for res in ["512px", "1K", "2K"]:
-            assert nb2.supports(ar, res), f"{ar} {res}"
+def test_nb2_1_supports_512px_and_full_matrix():
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "4:1", "1:4", "8:1", "1:8"]:
+        for res in ["512px", "1K", "2K", "4K"]:
+            assert nb.supports(ar, res), f"{ar} {res}"
+
+
+def test_flash_lite_supports_1k_across_14_ratios_and_rejects_other_sizes():
+    fast = etch.resolve_provider("gemini-3.1-flash-lite-image")
+    for ar in ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "4:1", "1:4", "8:1", "1:8"]:
+        assert fast.supports(ar, "1K"), ar
+        for bad_res in ("512px", "2K", "4K"):
+            assert not fast.supports(ar, bad_res), f"{ar} {bad_res}"
 
 
 def test_pro_still_rejects_512px_via_validate_capabilities():
-    """Pro's matrix is unchanged: 1K/2K only, and 512px fails with the existing message style."""
-    pro = etch.resolve_provider("gemini-3-pro-image-preview")
+    pro = etch.resolve_provider("gemini-3-pro-image")
     assert not pro.supports("16:9", "512px")
     with pytest.raises(ValueError, match="does not support"):
         etch.validate_capabilities(pro, "16:9", "512px")
 
 
-def test_nb2_max_reference_images_is_positive():
-    """NB2 must accept reference images so it can refine a picked variant."""
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    assert nb2.max_reference_images > 0
+def test_fast_and_nb2_1_max_reference_images_are_positive():
+    assert etch.resolve_provider("gemini-nano-banana-2.1").max_reference_images == 14
+    assert etch.resolve_provider("gemini-3.1-flash-lite-image").max_reference_images == 14
 
 
-def test_nb2_generate_uses_nb2_model_id_and_maps_512px_to_sdk_literal(monkeypatch):
-    """NB2 sends its own model_id and maps etch's '512px' to the SDK's '512'."""
+def test_nb2_1_generate_maps_512px_to_sdk_literal(monkeypatch):
+    """NB2.1 sends its own model_id and maps etch's '512px' to the SDK's '512'."""
     captured = {}
     monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    out = nb2.generate("draw a box", "16:9", "512px", "gk")
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    out = nb.generate("draw a box", "16:9", "512px", "gk")
 
     assert out == base64.b64decode(_PNG_B64)
-    assert captured["model"] == "gemini-3.1-flash-image"
+    assert captured["model"] == "gemini-nano-banana-2.1"
     assert captured["config"].image_config.image_size == "512"
     assert captured["config"].image_config.aspect_ratio == "16:9"
 
 
-def test_nb2_generate_passes_1k_and_2k_through_unchanged(monkeypatch):
+def test_nb2_generate_passes_1k_2k_4k_through_unchanged(monkeypatch):
     captured = {}
     monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    for res in ["1K", "2K"]:
-        nb2.generate("draw a box", "16:9", res, "gk")
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    for res in ["1K", "2K", "4K"]:
+        nb.generate("draw a box", "16:9", res, "gk")
         assert captured["config"].image_config.image_size == res
+        assert captured["config"].thinking_config is None
 
 
-def test_nb2_generate_with_references_includes_image_parts(monkeypatch):
+def test_pro_generate_supports_4k_and_omits_thinking_config_by_default(monkeypatch):
     captured = {}
     monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
-    nb2 = etch.resolve_provider("gemini-3.1-flash-image")
-    refs = [etch.ReferenceImage(b"fake-png-bytes-1", "image/png")]
-    nb2.generate("refine the pick", "16:9", "512px", "gk", reference_images=refs)
+    pro = etch.resolve_provider("gemini-3-pro-image")
+    pro.generate("draw a box", "16:9", "4K", "gk")
+    assert captured["config"].image_config.image_size == "4K"
+    assert captured["config"].thinking_config is None
 
-    assert captured["model"] == "gemini-3.1-flash-image"
+
+def test_nb2_1_generate_with_references_includes_image_parts(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    refs = [etch.ReferenceImage(b"fake-png-bytes-1", "image/png")]
+    nb.generate("refine the pick", "16:9", "2K", "gk", reference_images=refs)
+
+    assert captured["model"] == "gemini-nano-banana-2.1"
     parts = captured["contents"][0].parts
     assert len(parts) == 2  # 1 reference image + 1 text part
     image_parts = [p for p in parts if p.inline_data is not None]
@@ -623,14 +700,13 @@ def test_nb2_generate_with_references_includes_image_parts(monkeypatch):
     assert parts[-1].text == "refine the pick"
 
 
-def test_pro_generate_request_is_byte_identical_after_nb2(monkeypatch):
-    """Hard constraint: Pro still sends its own model_id and an unmapped 1K/2K image_size."""
+def test_pro_generate_request_is_clean_for_2k(monkeypatch):
     captured = {}
     monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
-    pro = etch.resolve_provider("gemini-3-pro-image-preview")
+    pro = etch.resolve_provider("gemini-3-pro-image")
     pro.generate("draw a box", "16:9", "2K", "gk")
 
-    assert captured["model"] == "gemini-3-pro-image-preview"
+    assert captured["model"] == "gemini-3-pro-image"
     assert captured["config"].image_config.image_size == "2K"
     assert captured["config"].image_config.aspect_ratio == "16:9"
     assert captured["contents"][0].parts[0].text == "draw a box"
@@ -781,31 +857,31 @@ def test_start_variant_job_over_max_variants_raises_before_queuing(monkeypatch):
     assert _NeverThread.instances == []
 
 
-def test_start_variant_job_defaults_to_nb2_at_512px(monkeypatch, tmp_path):
-    """Defaults route to gemini-3.1-flash-image at 512px without explicit args."""
-    provider = _register_variant_fake(monkeypatch, model_id="gemini-3.1-flash-image")
+def test_start_variant_job_defaults_to_flash_lite_at_1k(monkeypatch, tmp_path):
+    """Defaults route to gemini-3.1-flash-lite-image at 1K without explicit args."""
+    provider = _register_variant_fake(monkeypatch, model_id="gemini-3.1-flash-lite-image")
     monkeypatch.setenv("FAKE_API_KEY", "fk")
 
     job_id = etch.start_variant_job(["a composition"], output_dir=str(tmp_path))
 
-    assert len(provider.calls) == 1  # the provider registered under the NB2 id was used
-    assert provider.calls[0]["resolution"] == "512px"
+    assert len(provider.calls) == 1  # the provider registered under the fast id was used
+    assert provider.calls[0]["resolution"] == "1K"
     assert provider.calls[0]["aspect_ratio"] == "16:9"
     assert etch._jobs[job_id]["status"] == "complete"
 
 
 def test_start_variant_job_unsupported_combo_raises_before_queuing(monkeypatch):
-    """NB2 rejects an unknown resolution, and Pro rejects 512px, before queuing."""
+    """Flash-Lite rejects 2K/512px, and Pro rejects 512px, before queuing."""
     monkeypatch.setenv("GOOGLE_API_KEY", "gk")
     monkeypatch.setattr(etch.threading, "Thread", _NeverThread)
     _NeverThread.instances = []
     jobs_before = dict(etch._jobs)
 
     with pytest.raises(ValueError, match="does not support"):
-        etch.start_variant_job(["a composition"], resolution="4K")
+        etch.start_variant_job(["a composition"], resolution="2K")
     with pytest.raises(ValueError, match="does not support"):
         etch.start_variant_job(
-            ["a composition"], model="gemini-3-pro-image-preview", resolution="512px"
+            ["a composition"], model="gemini-3-pro-image", resolution="512px"
         )
 
     assert etch._jobs == jobs_before
@@ -938,3 +1014,121 @@ def test_start_variant_job_all_failures_marks_job_failed(monkeypatch, tmp_path):
     out = etch.check_job_status(job_id)
     assert out.startswith("failed")
     assert "boom" in out
+
+
+# --- thinking_level & skill prompt limits ------------------------------------
+
+
+def test_validate_thinking_level_accepts_supported_and_rejects_invalid():
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    fast = etch.resolve_provider("gemini-3.1-flash-lite-image")
+    pro = etch.resolve_provider("gemini-3-pro-image")
+    mai = etch.resolve_provider("mai-image-2.7")
+
+    assert etch.validate_thinking_level(nb, None) is None
+    assert etch.validate_thinking_level(nb, "  HIGH ") == "high"
+    assert etch.validate_thinking_level(nb, "minimal") == "minimal"
+    assert etch.validate_thinking_level(pro, "high") == "high"
+
+    with pytest.raises(ValueError, match="does not support thinking_level"):
+        etch.validate_thinking_level(pro, "minimal")
+    with pytest.raises(ValueError, match="does not support thinking_level"):
+        etch.validate_thinking_level(fast, "high")
+    with pytest.raises(ValueError, match="does not support thinking_level"):
+        etch.validate_thinking_level(mai, "high")
+    with pytest.raises(ValueError, match="does not support thinking_level"):
+        etch.validate_thinking_level(nb, "turbo")
+
+
+def test_gemini_generate_sets_thinking_config_when_supplied(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(etch.genai, "Client", _fake_gemini_client(captured))
+    nb = etch.resolve_provider("gemini-nano-banana-2.1")
+    nb.generate("draw a box", "16:9", "2K", "gk", thinking_level="high")
+    assert captured["config"].thinking_config.thinking_level == etch.types.ThinkingLevel.HIGH
+
+
+def test_start_diagram_job_rejects_invalid_thinking_level_before_queuing(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "gk")
+    monkeypatch.setattr(etch.threading, "Thread", _NeverThread)
+    _NeverThread.instances = []
+    jobs_before = dict(etch._jobs)
+
+    with pytest.raises(ValueError, match="thinking_level"):
+        etch.start_diagram_job(
+            "draw a box",
+            model="gemini-3-pro-image",
+            thinking_level="minimal",
+        )
+
+    assert etch._jobs == jobs_before
+    assert _NeverThread.instances == []
+
+
+def test_start_diagram_job_threads_thinking_level(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_generation(
+        job_id,
+        provider,
+        api_key,
+        description,
+        audience,
+        aspect_ratio,
+        resolution,
+        output_dir,
+        reference_images=(),
+        thinking_level=None,
+    ):
+        captured["thinking_level"] = thinking_level
+        with etch._jobs_lock:
+            etch._jobs[job_id]["status"] = "complete"
+            etch._jobs[job_id]["file_path"] = "unused"
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "gk")
+    monkeypatch.setattr(etch, "_run_generation", fake_run_generation)
+    monkeypatch.setattr(etch.threading, "Thread", _SyncThread)
+
+    etch.start_diagram_job(
+        "draw a box",
+        model="gemini-nano-banana-2.1",
+        thinking_level="HIGH",
+        output_dir=str(tmp_path),
+    )
+    assert captured["thinking_level"] == "high"
+
+
+def test_skill_registers_and_anchors_fit_under_max_audience_len():
+    """Every (register + audience anchor) pair in SKILL.md must fit within MAX_AUDIENCE_LEN."""
+    from pathlib import Path
+
+    skill_text = (Path(__file__).resolve().parent.parent / "skills" / "etch" / "SKILL.md").read_text()
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in skill_text.splitlines():
+        if line == "```":
+            if current is None:
+                current = []
+            else:
+                blocks.append("\n".join(current))
+                current = None
+        elif current is not None:
+            current.append(line)
+
+    registers = [b for b in blocks if b.startswith("House style — applies to every etch image")]
+    anchors = [b for b in blocks if b.startswith("Reader is ")]
+
+    assert len(registers) == 4
+    assert len(anchors) == 6
+    # Storybook default should use clean-line opaque fills rather than translucent watercolor washes.
+    assert "ligne claire" in registers[0]
+    assert "zero color bleeding" in registers[0].lower()
+    assert "watercolor-like washes" not in registers[0]
+
+    for reg in registers:
+        for anc in anchors:
+            combined = f"{reg}\n\n{anc}"
+            assert len(combined) <= etch.MAX_AUDIENCE_LEN, (
+                f"Combined audience length {len(combined)} exceeds {etch.MAX_AUDIENCE_LEN}"
+            )
+            assert etch._build_prompt("desc", combined)
